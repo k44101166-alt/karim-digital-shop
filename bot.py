@@ -7,6 +7,7 @@ from decimal import Decimal
 bot = telebot.TeleBot(os.environ["BOT_TOKEN"])
 ADMIN = int(os.environ["ADMIN_ID"])
 PAYPAL = os.environ["PAYPAL_EMAIL"]
+
 DB = os.path.join(
     os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."),
     "shop.db"
@@ -20,8 +21,12 @@ def query(sql, args=()):
 query("""CREATE TABLE IF NOT EXISTS products (
     id INTEGER PRIMARY KEY,
     name TEXT,
-    price INTEGER
+    price INTEGER,
+    photo TEXT
 )""")
+
+if "photo" not in [r[1] for r in query("PRAGMA table_info(products)")]:
+    query("ALTER TABLE products ADD COLUMN photo TEXT")
 
 query("""CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY,
@@ -37,6 +42,15 @@ def money(cents):
 def is_admin(m):
     return m.chat.type == "private" and m.from_user.id == ADMIN
 
+def get_price(value):
+    price = Decimal(value.strip().replace(",", "."))
+    if not price.is_finite() or not 0 < price <= 100000:
+        raise ValueError()
+    cents = int(price * 100)
+    if cents < 1 or price * 100 != cents:
+        raise ValueError()
+    return cents
+
 @bot.message_handler(commands=["start"])
 def start(m):
     if m.chat.type != "private":
@@ -49,7 +63,9 @@ def start(m):
         k.row("⚙️ لوحة الإدارة")
     bot.send_message(
         m.chat.id,
-        "🛍 مرحباً بك في Karim Digital Shop\n\nاختر الخدمة المطلوبة 👇",
+        "🛍 مرحباً بك في Karim Digital Shop\n\n"
+        "✨ متجر المنتجات والاشتراكات الرقمية\n\n"
+        "اختر الخدمة المطلوبة 👇",
         reply_markup=k
     )
 
@@ -58,7 +74,8 @@ def start(m):
 def admin(m):
     if not is_admin(m):
         return
-    bot.send_message(m.chat.id,
+    bot.send_message(
+        m.chat.id,
         "⚙️ لوحة الإدارة\n\n"
         "/add اسم المنتج | السعر\n"
         "/price رقم المنتج | السعر الجديد\n"
@@ -66,8 +83,54 @@ def admin(m):
         "/products عرض المنتجات\n"
         "/pending الطلبات المعلقة\n"
         "/approve رقم الطلب\n"
-        "/deliver رقم الطلب | تفاصيل التسليم"
+        "/deliver رقم الطلب | تفاصيل التسليم\n\n"
+        "📸 لإضافة منتج بصورة:\n"
+        "أرسل الصورة واكتب في وصفها:\n"
+        "اسم المنتج | السعر\n\n"
+        "لتغيير صورة منتج موجود، أرسل الصورة مع رقم المنتج فقط."
     )
+
+@bot.message_handler(content_types=["photo"])
+def add_photo(m):
+    if not is_admin(m):
+        return
+    try:
+        caption = (m.caption or "").strip()
+        photo = m.photo[-1].file_id
+
+        if caption.isdigit():
+            pid = int(caption)
+            rows = query(
+                "UPDATE products SET photo=? WHERE id=? RETURNING id",
+                (photo, pid)
+            )
+            if not rows:
+                bot.reply_to(m, "❌ المنتج غير موجود")
+                return
+            bot.reply_to(m, "✅ تم تحديث صورة المنتج")
+        else:
+            name, value = caption.split("|", 1)
+            name = name.strip()
+            if not name or len(name) > 200:
+                raise ValueError()
+            cents = get_price(value)
+            pid = query(
+                "INSERT INTO products(name,price,photo) VALUES (?,?,?) RETURNING id",
+                (name, cents, photo)
+            )[0][0]
+            bot.reply_to(
+                m,
+                f"✅ تم نشر المنتج في المتجر\n\n"
+                f"رقم المنتج: {pid}\n"
+                f"{name}\n"
+                f"💶 {money(cents)}"
+            )
+    except Exception:
+        bot.reply_to(
+            m,
+            "❌ أرسل الصورة مع الوصف التالي:\n"
+            "اسم المنتج | السعر"
+        )
 
 @bot.message_handler(commands=["add", "price", "delete"])
 def manage(m):
@@ -75,25 +138,37 @@ def manage(m):
         return
     try:
         cmd, arg = m.text.split(" ", 1)
+
         if cmd == "/delete":
-            query("DELETE FROM products WHERE id=?", (int(arg),))
+            rows = query(
+                "DELETE FROM products WHERE id=? RETURNING id",
+                (int(arg),)
+            )
         else:
             name, value = arg.split("|", 1)
-            price = Decimal(value.strip().replace(",", "."))
-            if not price.is_finite() or not 0 < price <= 100000:
-                raise ValueError()
-            cents = int(price * 100)
-            if cents < 1:
-                raise ValueError()
+            cents = get_price(value)
+
             if cmd == "/add":
                 if not name.strip() or len(name) > 200:
                     raise ValueError()
-                query("INSERT INTO products(name,price) VALUES (?,?)",
-                      (name.strip(), cents))
+                rows = query(
+                    "INSERT INTO products(name,price) VALUES (?,?) RETURNING id",
+                    (name.strip(), cents)
+                )
             else:
-                query("UPDATE products SET price=? WHERE id=?",
-                      (cents, int(name)))
-        bot.reply_to(m, "✅ تم حفظ التعديل")
+                rows = query(
+                    "UPDATE products SET price=? WHERE id=? RETURNING id",
+                    (cents, int(name))
+                )
+
+        if not rows:
+            bot.reply_to(m, "❌ المنتج غير موجود")
+            return
+
+        bot.reply_to(
+            m,
+            f"✅ تم حفظ التعديل\nرقم المنتج: {rows[0][0]}"
+        )
     except Exception:
         bot.reply_to(m, "❌ تحقق من صيغة الأمر")
 
@@ -102,91 +177,162 @@ def manage(m):
 def shop(m):
     if m.chat.type != "private":
         return
-    rows = query("SELECT id,name,price FROM products")
+
+    rows = query(
+        "SELECT id,name,price,photo FROM products ORDER BY id DESC"
+    )
+
     if not rows:
         bot.reply_to(m, "لا توجد منتجات حالياً")
-    for pid, name, price in rows:
+        return
+
+    for pid, name, price, photo in rows:
         k = types.InlineKeyboardMarkup()
         k.add(types.InlineKeyboardButton(
-            "🛒 طلب المنتج", callback_data=f"buy:{pid}"
+            "🛒 شراء الآن",
+            callback_data=f"buy:{pid}"
         ))
-        bot.send_message(m.chat.id,
-            f"#{pid}\n{name}\n💶 {money(price)}",
-            reply_markup=k)
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("buy:"))
+        caption = (
+            f"🛍 {name}\n\n"
+            f"💶 السعر: {money(price)}\n"
+            f"🔢 رقم المنتج: {pid}\n\n"
+            "👇 اضغط على شراء الآن للطلب"
+        )
+
+        if photo:
+            try:
+                bot.send_photo(
+                    m.chat.id,
+                    photo,
+                    caption=caption,
+                    reply_markup=k
+                )
+                continue
+            except telebot.apihelper.ApiTelegramException:
+                pass
+
+        bot.send_message(
+            m.chat.id,
+            caption,
+            reply_markup=k
+        )
+
+@bot.callback_query_handler(func=lambda c: bool(c.data) and c.data.startswith("buy:"))
 def buy(c):
     bot.answer_callback_query(c.id)
-    if c.message.chat.type != "private":
+
+    if not c.message or c.message.chat.type != "private":
         return
-    rows = query("SELECT name,price FROM products WHERE id=?",
-                 (int(c.data.split(":")[1]),))
+
+    rows = query(
+        "SELECT name,price FROM products WHERE id=?",
+        (int(c.data.split(":")[1]),)
+    )
+
     if not rows:
         bot.send_message(c.from_user.id, "المنتج غير متوفر")
         return
+
     name, price = rows[0]
+
     oid = query(
         "INSERT INTO orders(user_id,name,price) VALUES (?,?,?) RETURNING id",
         (c.from_user.id, name, price)
     )[0][0]
-    bot.send_message(c.from_user.id,
-        f"📦 طلب رقم {oid}\n{name}\n"
-        f"المبلغ: {money(price)}\n\n"
-        f"ادفع عبر PayPal إلى:\n{PAYPAL}\n\n"
-        f"أضف رقم الطلب {oid} في ملاحظة الدفع.\n"
-        "سيتم تأكيد الطلب بعد التحقق من وصول الدفع.")
-    bot.send_message(ADMIN,
-        f"🔔 طلب جديد #{oid}\n{name}\n"
+
+    bot.send_message(
+        c.from_user.id,
+        f"📦 طلب رقم {oid}\n\n"
+        f"🛍 {name}\n"
+        f"💶 المبلغ: {money(price)}\n\n"
+        f"💳 ادفع عبر PayPal إلى:\n{PAYPAL}\n\n"
+        f"أضف رقم الطلب {oid} في ملاحظة الدفع.\n\n"
+        "سيتم تأكيد الطلب بعد التحقق من وصول الدفع."
+    )
+
+    bot.send_message(
+        ADMIN,
+        f"🔔 طلب جديد #{oid}\n"
+        f"{name}\n"
         f"{money(price)}\n"
-        f"الزبون: {c.from_user.id}")
+        f"الزبون: {c.from_user.id}"
+    )
 
 @bot.message_handler(commands=["orders"])
 @bot.message_handler(func=lambda m: m.text == "📦 طلباتي")
 def orders(m):
     if m.chat.type != "private":
         return
+
     rows = query(
         "SELECT id,name,price,status FROM orders WHERE user_id=?",
         (m.from_user.id,)
     )
+
     status = {
-        "pending": "في انتظار الدفع",
-        "paid": "تم تأكيد الدفع",
-        "delivered": "تم التسليم"
+        "pending": "⏳ في انتظار الدفع",
+        "paid": "✅ تم تأكيد الدفع",
+        "delivered": "🎁 تم التسليم"
     }
+
     if not rows:
         bot.reply_to(m, "لا توجد طلبات")
+        return
+
     for oid, name, price, state in rows:
-        bot.send_message(m.chat.id,
-            f"#{oid} - {name}\n{money(price)}\n{status[state]}")
+        bot.send_message(
+            m.chat.id,
+            f"#{oid} - {name}\n"
+            f"{money(price)}\n"
+            f"{status.get(state, state)}"
+        )
 
 @bot.message_handler(commands=["pending"])
 def pending(m):
     if not is_admin(m):
         return
-    rows = query("SELECT id,name,price,user_id FROM orders WHERE status='pending'")
+
+    rows = query(
+        "SELECT id,name,price,user_id FROM orders WHERE status='pending'"
+    )
+
     if not rows:
         bot.reply_to(m, "لا توجد طلبات معلقة")
+        return
+
     for oid, name, price, uid in rows:
-        bot.send_message(ADMIN,
-            f"#{oid} - {name}\n{money(price)}\n"
-            f"الزبون: {uid}\n/approve {oid}")
+        bot.send_message(
+            ADMIN,
+            f"#{oid} - {name}\n"
+            f"{money(price)}\n"
+            f"الزبون: {uid}\n"
+            f"/approve {oid}"
+        )
 
 @bot.message_handler(commands=["approve"])
 def approve(m):
     if not is_admin(m):
         return
+
     try:
         oid = int(m.text.split()[1])
+
         rows = query(
             "UPDATE orders SET status='paid' WHERE id=? AND status='pending' RETURNING user_id",
             (oid,)
         )
+
         if not rows:
             bot.reply_to(m, "الطلب غير موجود أو مؤكد مسبقاً")
             return
-        bot.send_message(rows[0][0], f"✅ تم تأكيد دفع الطلب #{oid}")
-        bot.reply_to(m, "تم تأكيد الطلب")
+
+        bot.send_message(
+            rows[0][0],
+            f"✅ تم تأكيد دفع الطلب #{oid}"
+        )
+
+        bot.reply_to(m, "✅ تم تأكيد الطلب")
     except Exception:
         bot.reply_to(m, "تحقق من رقم الطلب وحالته")
 
@@ -194,16 +340,32 @@ def approve(m):
 def deliver(m):
     if not is_admin(m):
         return
+
     try:
         oid, content = m.text.split(" ", 1)[1].split("|", 1)
         oid = int(oid)
-        rows = query("SELECT user_id FROM orders WHERE id=? AND status='paid'", (oid,))
+
+        rows = query(
+            "SELECT user_id FROM orders WHERE id=? AND status='paid'",
+            (oid,)
+        )
+
         if not rows or not content.strip():
             bot.reply_to(m, "تحقق من الطلب وتأكيد الدفع")
             return
-        bot.send_message(rows[0][0],
-            f"🎁 طلبك رقم {oid}\n{content.strip()}")
-        query("UPDATE orders SET status='delivered' WHERE id=?", (oid,))
+
+        bot.send_message(
+            rows[0][0],
+            f"🎁 طلبك رقم {oid}\n\n"
+            f"{content.strip()}\n\n"
+            "شكراً لثقتك في Karim Digital Shop ❤️"
+        )
+
+        query(
+            "UPDATE orders SET status='delivered' WHERE id=?",
+            (oid,)
+        )
+
         bot.reply_to(m, "✅ تم التسليم")
     except Exception:
         bot.reply_to(m, "تعذر التسليم، تحقق من الطلب")
@@ -212,16 +374,33 @@ def deliver(m):
 def other(m):
     if m.chat.type != "private":
         return
+
     if m.text == "👤 حسابي":
-        bot.reply_to(m, f"رقم حسابك: {m.from_user.id}")
+        bot.reply_to(
+            m,
+            f"👤 رقم حسابك: {m.from_user.id}"
+        )
+
+    elif m.text == "/balance":
+        bot.reply_to(m, "نظام الرصيد غير متاح حالياً")
+
     elif m.text == "💳 طريقة الدفع":
-        bot.reply_to(m, "الدفع عبر PayPal بعد اختيار المنتج")
+        bot.reply_to(m, "💳 الدفع عبر PayPal بعد اختيار المنتج")
+
     elif m.text in ["🎧 الدعم الفني", "/support"]:
-        bot.reply_to(m, "أرسل /support متبوعاً برسالتك")
+        bot.reply_to(
+            m,
+            "أرسل /support متبوعاً برسالتك"
+        )
+
     elif m.text and m.text.startswith("/support "):
-        bot.send_message(ADMIN,
-            f"رسالة دعم من {m.from_user.id}:\n{m.text[9:]}")
-        bot.reply_to(m, "تم إرسال رسالتك للإدارة")
+        bot.send_message(
+            ADMIN,
+            f"📩 رسالة دعم من {m.from_user.id}:\n"
+            f"{m.text[9:]}"
+        )
+        bot.reply_to(m, "✅ تم إرسال رسالتك للإدارة")
+
     else:
         bot.reply_to(m, "اختر خدمة من القائمة /start")
 
